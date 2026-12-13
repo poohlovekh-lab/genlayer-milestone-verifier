@@ -387,18 +387,105 @@ class UrlValidationTests(Base):
             self.assertIn(expected, str(ctx.exception.data), msg=url)
         self.assertEqual(nondet.render_calls(), [])  # no network on invalid input
 
-    def test_subdomain_is_allowed_and_url_is_normalized(self):
+    def test_subdomain_is_allowed_and_only_scheme_and_host_are_normalized(self):
         contract = self.deploy()
         milestone_id = self.register(contract)
-        gist = "https://gist.github.com/alice/abcdef/"
-        nondet.set_page(gist.lower().rstrip("/"), PAGE)
+        submitted = "HTTPS://GIST.GitHub.com/alice/abcdef/"
+        normalized = "https://gist.github.com/alice/abcdef/"
+        nondet.set_page(normalized, PAGE)
         self.answer(["repo_public", "readme_quality"], 95)
         self.answer(["repo_public", "readme_quality"], 95)
         message.reset(BOB)
-        result = contract.evaluate(milestone_id, gist)
+        result = contract.evaluate(milestone_id, submitted)
+
         self.assertEqual(result["verdict"], "VERIFIED")
-        self.assertTrue(contract.is_evidence_used(milestone_id, gist))
-        self.assertTrue(contract.is_evidence_used(milestone_id, gist.rstrip("/").upper()))
+        record = contract.get_latest_record(milestone_id)
+        self.assertEqual(record["evidence_url"], normalized)
+        self.assertEqual(record["evidence_host"], "gist.github.com")
+        # scheme and host case, and a leading www., are not meaningful
+        self.assertTrue(contract.is_evidence_used(milestone_id, submitted))
+        self.assertTrue(
+            contract.is_evidence_used(milestone_id, "https://www.gist.github.com/alice/abcdef/")
+        )
+        # path case and the trailing slash are meaningful, so they stay distinct
+        self.assertFalse(contract.is_evidence_used(milestone_id, "https://gist.github.com/Alice/abcdef/"))
+        self.assertFalse(contract.is_evidence_used(milestone_id, "https://gist.github.com/alice/abcdef"))
+        # the page was fetched from the submitted case, not a lowercased url
+        self.assertEqual(nondet.render_calls(), [normalized, normalized])
+
+    def test_path_and_query_case_are_preserved_for_fetch_store_and_dedupe(self):
+        contract = self.deploy()
+        milestone_id = self.register(contract)
+        url = "https://github.com/Alice/Milestone-Verifier/blob/Main/README.md?Rev=ABC"
+        # only the exact-case url has a page: a lowercased fetch would fail
+        nondet.set_page(url, PAGE)
+        self.answer(["repo_public", "readme_quality"], 95)
+        self.answer(["repo_public", "readme_quality"], 95)
+        result = self.evaluate(contract, milestone_id, url=url, page=None)
+
+        self.assertEqual(result["verdict"], "VERIFIED")
+        record = contract.get_latest_record(milestone_id)
+        self.assertEqual(record["evidence_url"], url)
+        self.assertEqual(nondet.render_calls(), [url, url])
+        self.assertTrue(contract.is_evidence_used(milestone_id, url))
+        self.assertFalse(contract.is_evidence_used(milestone_id, url.lower()))
+
+    def test_trailing_slash_is_a_distinct_evidence_url(self):
+        contract = self.deploy()
+        milestone_id = self.register(contract)
+        with_slash = URL + "/"
+        nondet.set_page(URL, PAGE)
+        nondet.set_page(with_slash, PAGE)
+        self.answer([], 10)
+        self.answer([], 10)
+        self.evaluate(contract, milestone_id, page=None)
+
+        self.assertTrue(contract.is_evidence_used(milestone_id, URL))
+        self.assertFalse(contract.is_evidence_used(milestone_id, with_slash))
+
+        # ... and the slash form is separate evidence, not a duplicate
+        self.answer(["repo_public", "readme_quality"], 95)
+        self.answer(["repo_public", "readme_quality"], 95)
+        second = self.evaluate(contract, milestone_id, url=with_slash, page=None)
+        self.assertEqual(second["verdict"], "VERIFIED")
+        self.assertEqual(second["record_id"], "ms-1#1")
+        self.assertEqual(contract.get_record(milestone_id, 1)["evidence_url"], with_slash)
+
+    def test_host_case_variant_is_still_a_duplicate(self):
+        contract = self.deploy()
+        milestone_id = self.register(contract)
+        nondet.set_page(URL, PAGE)
+        self.answer([], 10)
+        self.answer([], 10)
+        self.evaluate(contract, milestone_id)
+
+        with self.assertRaises(vm.UserError) as ctx:
+            self.evaluate(
+                contract,
+                milestone_id,
+                url="https://GitHub.com/alice/milestone-verifier",
+            )
+        self.assertIn("already evaluated", str(ctx.exception.data))
+
+
+class EvidenceUrlNormalizationTests(Base):
+    def test_port_and_tail_are_preserved(self):
+        normalized, host = mod._check_evidence_url(
+            "HTTPS://WWW.GitHub.com:8443/Alice/Repo?Tab=README#L3", ["github.com"]
+        )
+        self.assertEqual(normalized, "https://github.com:8443/Alice/Repo?Tab=README#L3")
+        self.assertEqual(host, "github.com")
+
+    def test_non_numeric_port_is_rejected(self):
+        with self.assertRaises(vm.UserError) as ctx:
+            mod._check_evidence_url("https://github.com:abc/alice/repo", ["github.com"])
+        self.assertIn("port must be numeric", str(ctx.exception.data))
+
+    def test_bare_domain_with_or_without_slash_is_rejected(self):
+        for url in ("https://github.com", "https://github.com/", "https://github.com?tab=readme"):
+            with self.assertRaises(vm.UserError, msg=url) as ctx:
+                mod._check_evidence_url(url, ["github.com"])
+            self.assertIn("specific page", str(ctx.exception.data), msg=url)
 
 
 class ConsensusTests(Base):
@@ -500,6 +587,134 @@ class ConsensusTests(Base):
         with self.assertRaises(vm.UserError) as ctx:
             self.evaluate(contract, milestone_id, page=None)
         self.assertTrue(str(ctx.exception.data).startswith("[EXTERNAL]"))
+
+
+class LeaderPayloadAuditTests(Base):
+    """The persisted record is built from the leader payload, so a validator that
+    only compares the verdict with its own analysis can still accept a
+    self-contradictory record. These tests hand the validator a payload whose own
+    fields disagree with each other, exactly as a buggy or hostile leader would.
+    """
+
+    def evaluate_with_payload(self, contract, milestone_id, patch, url=URL):
+        """Run one evaluate() as BOB, rewriting the leader payload before the real
+        validator_fn sees it. The mutation is only in the payload: the leader's own
+        analysis still produced it, so the excerpt and literal scan are genuine."""
+        real_run_nondet = mod.gl.vm.run_nondet
+
+        def spy(leader_fn, validator_fn, **kwargs):
+            def call():
+                leader_value = leader_fn()
+                payload = {}
+                for key in leader_value:
+                    payload[key] = leader_value[key]
+                patch(payload)
+                accepted = validator_fn(vm.Return(payload))
+                if accepted is not True:
+                    raise vm.UserError("[CONSENSUS] validators rejected the leader result")
+                return leader_value
+
+            return mod.Lazy(call)
+
+        mod.gl.vm.run_nondet = spy
+        try:
+            message.reset(BOB)
+            return contract.evaluate(milestone_id, url)
+        finally:
+            mod.gl.vm.run_nondet = real_run_nondet
+
+    def assert_rejected_without_state_change(self, contract, milestone_id, patch, url=URL):
+        with self.assertRaises(vm.UserError) as ctx:
+            self.evaluate_with_payload(contract, milestone_id, patch, url=url)
+        self.assertTrue(self.consensus_failed(ctx.exception), str(ctx.exception.data))
+        summary = contract.get_milestone(milestone_id)
+        self.assertEqual(summary["state"], mod.OPEN)
+        self.assertEqual(summary["attempts"], 0)
+        self.assertFalse(contract.is_evidence_used(milestone_id, url))
+
+    def queue_honest_round(self, leader_score=95, validator_score=95):
+        nondet.set_page(URL, PAGE)
+        self.answer(["repo_public", "readme_quality"], leader_score)
+        self.answer(["repo_public", "readme_quality"], validator_score)
+
+    def test_honest_payload_is_accepted(self):
+        contract = self.deploy()
+        milestone_id = self.register(contract)
+        self.queue_honest_round()
+        result = self.evaluate_with_payload(contract, milestone_id, lambda payload: None)
+        self.assertEqual(result["verdict"], "VERIFIED")
+
+    def test_duplicate_key_in_satisfied_is_rejected(self):
+        contract = self.deploy()
+        milestone_id = self.register(contract)
+        self.queue_honest_round()
+
+        def patch(payload):
+            payload["satisfied"] = ["repo_public", "repo_public"]
+            payload["missing"] = []
+
+        self.assert_rejected_without_state_change(contract, milestone_id, patch)
+
+    def test_unknown_requirement_key_is_rejected(self):
+        contract = self.deploy()
+        milestone_id = self.register(contract)
+        self.queue_honest_round()
+
+        def patch(payload):
+            payload["satisfied"] = ["repo_public", "made_up_key"]
+            payload["missing"] = []
+
+        self.assert_rejected_without_state_change(contract, milestone_id, patch)
+
+    def test_key_listed_as_satisfied_and_missing_is_rejected(self):
+        contract = self.deploy()
+        milestone_id = self.register(contract, requirements=REQUIREMENTS_TWO_ADVISORY)
+        nondet.set_page(URL, PAGE)
+        self.answer(["repo_public", "readme_quality"], 95)
+        self.answer(["repo_public", "readme_quality"], 95)
+
+        def patch(payload):
+            # same length as the requirement list, but overlapping and short a key
+            payload["satisfied"] = ["repo_public", "readme_quality"]
+            payload["missing"] = ["repo_public"]
+
+        self.assert_rejected_without_state_change(contract, milestone_id, patch)
+
+    def test_verified_claim_with_score_below_min_score_is_rejected(self):
+        """The reviewer's example: verdict VERIFIED, score within tolerance of the
+        validator's own score, but the leader's own score is under min_score."""
+        contract = self.deploy()
+        milestone_id = self.register(contract, min_score=92)
+        self.queue_honest_round(leader_score=95, validator_score=95)
+
+        def patch(payload):
+            payload["score"] = 85  # |85 - 95| = 10, inside SCORE_TOLERANCE
+
+        self.assert_rejected_without_state_change(contract, milestone_id, patch)
+
+    def test_rejected_claim_whose_own_fields_derive_verified_is_rejected(self):
+        contract = self.deploy()
+        milestone_id = self.register(contract, min_score=90)
+        # leader's honest analysis passes; the validator's own analysis lands at 88
+        # and therefore also derives REJECTED, so only the payload's own
+        # inconsistency can expose the contradiction.
+        self.queue_honest_round(leader_score=95, validator_score=88)
+
+        def patch(payload):
+            payload["verdict"] = "REJECTED"
+
+        self.assert_rejected_without_state_change(contract, milestone_id, patch)
+
+    def test_verified_claim_with_a_literal_string_still_missing_is_rejected(self):
+        contract = self.deploy()
+        milestone_id = self.register(contract)
+        self.queue_honest_round()
+
+        def patch(payload):
+            payload["tokens_found"] = []
+            payload["tokens_missing"] = ["Apache-2.0"]
+
+        self.assert_rejected_without_state_change(contract, milestone_id, patch)
 
 
 class LifecycleTests(Base):

@@ -33,6 +33,10 @@ the outcome:
 
 1. Deterministic pre-flight (no network, no LLM): authorisation, state, attempt
    budget, URL syntax, https-only, evidence-domain allow list, duplicate evidence.
+   Only the scheme and the host of an evidence URL are case-normalized; its path,
+   query and trailing slash are preserved byte for byte, because those are
+   case-sensitive and two spellings can render two different pages. The same
+   exact string is fetched, stored and used as the duplicate key.
 2. The leader fetches the page and, inside one non-deterministic block, asks the
    model only for per-requirement evidence (a boolean matrix) plus a 0-100
    coverage score.
@@ -47,6 +51,13 @@ the outcome:
    must appear in the validator's own render of the page). A validator that only
    inspected the leader's payload shape would be rubber-stamping; this one
    re-derives the decision from its own copy of the evidence.
+   The audit lists in the payload are re-checked as data too: `satisfied` and
+   `missing` must be duplicate-free, disjoint and cover exactly the configured
+   requirement keys, and the leader's own score, requirement matrix and literal
+   scan must derive the verdict it states. A payload that says VERIFIED while
+   carrying a score below min_score, a contradictory requirement list or a
+   missing literal string is rejected even when the validator agrees on the
+   verdict itself.
 5. Malformed model output raises LLM_ERROR so validators disagree and the network
    rotates to another leader instead of accepting garbage.
 
@@ -72,7 +83,7 @@ from genlayer.types import *
 from genlayer.storage import TreeMap
 
 CONTRACT_NAME = "MilestoneVerifier"
-CONTRACT_VERSION = "1.0.0"
+CONTRACT_VERSION = "1.0.1"
 
 # Milestone states
 OPEN = "OPEN"
@@ -337,6 +348,14 @@ def _check_evidence_url(raw: str, allowed_domains: list) -> tuple:
 
     https only, a real domain, a concrete path, no credentials, and the host must
     be one of (or a subdomain of) the milestone's allow-listed domains.
+
+    Only the scheme and the host are normalized (scheme lower-cased, host
+    lower-cased with a leading `www.` dropped). The authority's port, and the
+    whole tail - path, query and fragment, including any trailing slash - are
+    kept exactly as submitted: those parts are case-sensitive in HTTP and two
+    spellings such as /Alice/Repo and /alice/repo can render different pages, so
+    collapsing them would let one URL fetch, and be deduplicated against, a page
+    the contributor never pointed at.
     """
     if not isinstance(raw, str):
         raise gl.vm.UserError(ERROR_EXPECTED + " evidence url must be a string")
@@ -348,8 +367,8 @@ def _check_evidence_url(raw: str, allowed_domains: list) -> tuple:
     for ch in url:
         if ch in FORBIDDEN_URL_CHARS or ord(ch) < 32:
             raise gl.vm.UserError(ERROR_EXPECTED + " evidence url contains invalid characters")
-    lowered = url.lower()
-    if not lowered.startswith("https://"):
+    # The scheme is compared case-insensitively but always stored lower-case.
+    if url[:8].lower() != "https://":
         raise gl.vm.UserError(ERROR_EXPECTED + " evidence url must start with https://")
 
     rest = url[8:]
@@ -365,8 +384,11 @@ def _check_evidence_url(raw: str, allowed_domains: list) -> tuple:
     if authority.startswith("[") or "@" in authority:
         raise gl.vm.UserError(ERROR_EXPECTED + " evidence url host must be a plain domain")
     host = authority
+    port = ""
     if ":" in authority:
-        host = authority.split(":", 1)[0]
+        host, port = authority.split(":", 1)
+        if port == "" or not _only_digits(port):
+            raise gl.vm.UserError(ERROR_EXPECTED + " evidence url port must be numeric")
     host = host.lower()
     if host.startswith("www."):
         host = host[4:]
@@ -393,9 +415,10 @@ def _check_evidence_url(raw: str, allowed_domains: list) -> tuple:
             ERROR_EXPECTED + " evidence url must point at a specific page, not a bare domain"
         )
 
-    normalized = lowered
-    while normalized.endswith("/"):
-        normalized = normalized[:-1]
+    normalized = "https://" + host
+    if port != "":
+        normalized = normalized + ":" + port
+    normalized = normalized + tail
     return normalized, host
 
 
@@ -1144,8 +1167,11 @@ class MilestoneVerifier(gl.contract.Contract):
             if sorted(leader_tokens) != sorted(mine["tokens_found"]):
                 return False
 
-            # 2b. The audit fields must be well formed and cover every requirement,
-            # so a malformed leader payload cannot be persisted after consensus.
+            # 2b. The audit fields must be well formed and cover exactly the
+            # configured requirement keys, so a malformed leader payload cannot be
+            # persisted after consensus. A duplicated key, a key that was never
+            # configured, or a key listed as both satisfied and missing is a
+            # contradictory record even when the verdict itself agrees.
             leader_satisfied = leader_data.get("satisfied")
             leader_missing = leader_data.get("missing")
             leader_tokens_missing = leader_data.get("tokens_missing")
@@ -1155,7 +1181,23 @@ class MilestoneVerifier(gl.contract.Contract):
                 return False
             if not isinstance(leader_tokens_missing, list) or not _all_str(leader_tokens_missing):
                 return False
-            if len(leader_satisfied) + len(leader_missing) != len(requirements):
+            expected_keys = []
+            for req in requirements:
+                expected_keys.append(req["key"])
+            covered = []
+            for key in leader_satisfied:
+                if key not in expected_keys:
+                    return False
+                if key in covered:
+                    return False
+                covered.append(key)
+            for key in leader_missing:
+                if key not in expected_keys:
+                    return False
+                if key in covered:
+                    return False
+                covered.append(key)
+            if len(covered) != len(expected_keys):
                 return False
             if sorted(leader_tokens_missing) != sorted(mine["tokens_missing"]):
                 return False
@@ -1178,13 +1220,38 @@ class MilestoneVerifier(gl.contract.Contract):
                 return False
 
             # 6. Coverage score within tolerance.
-            leader_score = _as_int(leader_data.get("score"))
+            try:
+                leader_score = _as_int(leader_data.get("score"))
+            except gl.vm.UserError:
+                return False
             if leader_score < 0 or leader_score > 100:
                 return False
             if abs(leader_score - mine["score"]) > SCORE_TOLERANCE:
                 return False
 
-            # 7. A rationale is required for the audit trail.
+            # 7. The leader's own fields must derive the verdict it states. The
+            # record is built from this payload, so a payload that claims VERIFIED
+            # while its own score is below min_score, one of its mandatory keys is
+            # missing, or one of its literal strings is absent would persist a
+            # contradictory VERIFIED record. Re-deriving here uses only leader
+            # fields (score, requirement matrix, literal scan), never the
+            # validator's own analysis.
+            leader_matrix = {}
+            for key in expected_keys:
+                leader_matrix[key] = key in leader_satisfied
+            derived = _decide(
+                requirements, leader_matrix, tokens, leader_tokens, leader_score, min_score
+            )
+            if leader_data.get("verdict") != derived["verdict"]:
+                return False
+            if sorted(leader_satisfied) != sorted(derived["satisfied"]):
+                return False
+            if sorted(leader_missing) != sorted(derived["missing"]):
+                return False
+            if sorted(leader_tokens_missing) != sorted(derived["tokens_missing"]):
+                return False
+
+            # 8. A rationale is required for the audit trail.
             rationale = leader_data.get("rationale")
             if not isinstance(rationale, str) or rationale.strip() == "":
                 return False

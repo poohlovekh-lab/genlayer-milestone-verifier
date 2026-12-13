@@ -128,12 +128,13 @@ Every validator **re-fetches the page and re-runs the extraction itself**, then 
 | 1 | leader payload is a well-formed object | a malformed payload must not be persisted |
 | 2 | the stored excerpt's first 160 chars appear in the validator's own render | the evidence record must be real, not leader-invented |
 | 3 | the literal-string scan is identical | deterministic, so any difference means the page differed |
-| 4 | `satisfied ∪ missing` covers every requirement, no duplicates in type | the audit record must be complete |
+| 4 | `satisfied ∪ missing` is duplicate-free, disjoint and covers exactly the configured requirement keys | the audit record must be complete and consistent |
 | 5 | every **mandatory** requirement judged the same way | decisions must not hinge on model mood |
 | 6 | at most **one advisory** requirement may differ | tolerance for genuinely ambiguous nice-to-haves |
 | 7 | the derived verdict is identical | the decision, not just the fields, must agree |
-| 8 | coverage score within **±12** | LLM scores drift; the decision still has to land the same side |
-| 9 | a non-empty rationale exists | the record has to be readable by a human later |
+| 8 | the leader's own score, requirement matrix and literal scan derive the verdict it states | the record is written from the payload, so a `VERIFIED` record must not carry a score below `min_score`, a contradictory requirement list or a missing literal string |
+| 9 | coverage score within **±12** | LLM scores drift; the decision still has to land the same side |
+| 10 | a non-empty rationale exists | the record has to be readable by a human later |
 
 If any check fails the validator returns `False`, GenLayer rotates to another leader, and if
 consensus still cannot be reached the transaction ends undetermined — **no state changes, no
@@ -272,6 +273,10 @@ contract whose job is judgement.
 * Only the assignee — or the first claimer of an open milestone — can submit evidence.
 * The creator can never submit evidence to their own milestone (no self-dealing).
 * Evidence must be `https`, on an allow-listed domain or its subdomain, with a concrete path.
+* Evidence URLs are normalized on the scheme and the host only (both lower-cased, a leading
+  `www.` dropped). The port, path, query and fragment — including a trailing slash — are kept
+  exactly as submitted for fetching, storage and duplicate detection, because those parts are
+  case-sensitive and two spellings of one host can render two different pages.
 * The same URL cannot be evaluated twice for a milestone.
 * Attempt budgets are hard caps, and terminal states accept no new evidence.
 * Only the creator can accept, dispute, cancel or reassign.
@@ -306,7 +311,7 @@ storage and compute stay proportional to the milestone count rather than to page
 
 ```bash
 cd genlayer-milestone-verifier
-python3 -m unittest discover -s tests -v      # 47 tests
+python3 -m unittest discover -s tests -v      # 60 tests
 ```
 
 The suite runs against `tests/support/genlayer`, a small in-process stand-in for the SDK that
@@ -325,16 +330,36 @@ Coverage highlights:
 | Area | Tests |
 |---|---|
 | Registration and validation (title, requirement DSL, domains, tokens, budgets, assignee) | `RegistrationTests`, `UrlValidationTests` |
+| Evidence URL normalization: scheme/host case folding, preserved path/query case, preserved trailing slash, port handling, dedupe | `UrlValidationTests`, `EvidenceUrlNormalizationTests` |
 | State machine: pass, fail, resubmit, claim, terminal states, budgets, duplicate evidence | `EvaluationTests` |
 | Consensus: mandatory disagreement, advisory tolerance, score drift, excerpt anchoring, malformed output, transient failure | `ConsensusTests` |
+| Leader payload audit: duplicate / unknown / overlapping requirement keys, `VERIFIED` claims contradicted by the payload's own score or literal scan, and the reverse | `LeaderPayloadAuditTests` |
 | Lifecycle: accept, dispute (+window, +budget), cancel, reassign | `LifecycleTests` |
 | Views, pagination, stats, proofs | `ViewTests` |
 | Deployment policy: pinned runner, single contract class, storage-safe annotations, forbidden imports, no `self` inside non-deterministic blocks, classified errors | `test_contract_policy.py` |
 
-### Verification status (as of 2026-12-11)
+### Review fixes in 1.0.1 (2026-12-13)
 
-* `python3 -m unittest discover -s tests` → **47 tests, OK**.
-* `genvm-lint lint contracts/milestone_verifier.py` → **passed** (AST safety checks).
+Two Steward findings were addressed; each has tests that fail against 1.0.0 and pass now.
+
+1. **Case-sensitive evidence URLs.** `_check_evidence_url` no longer lower-cases the whole URL or
+   strips trailing slashes. Only the scheme and the host are normalized; the port, path, query,
+   fragment and any trailing slash are preserved byte for byte and that exact string is fetched,
+   stored in `Record.evidence_url` and used as the `used_evidence` key.
+2. **Leader payload audit.** `validator_fn` now requires `satisfied` and `missing` to be free of
+   duplicates, mutually disjoint and an exact cover of the configured requirement keys, and
+   re-derives the verdict from the leader's own fields (its score, its requirement matrix and its
+   literal scan) with the same `_decide()` used everywhere else. A payload that claims `VERIFIED`
+   with a score below `min_score`, a missing mandatory key or an absent literal string — or the
+   reverse — is rejected even when the validator agrees on the core verdict, so no
+   self-contradictory record can be persisted.
+
+### Verification status (as of 2026-12-13, contract 1.0.1)
+
+* `python3 -m unittest discover -s tests` → **60 tests, OK**.
+* `genvm-lint lint contracts/milestone_verifier.py` → **passed** (3 AST safety checks).
+* Studio dry-run (`gen_getContractSchemaForCode` against `studio.genlayer.com/api`) → schema
+  returned with no error, see the commit message for the exact call.
 * Runner pin `kzybg95x1gn21dw72m7hyg0maaap04n4nx55j9yt6fkdqxtz6bz0` was confirmed against
   `genvm-manager v0.6.0-rc19`, `executor/v0.4.0/data/all.json`, where it is the current
   `py-genlayer` runner for the v0.4 executor line.
